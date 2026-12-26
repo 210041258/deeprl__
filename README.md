@@ -1,97 +1,74 @@
-# Deep RL for traffic signal control
+# Deep Reinforcement Learning for Traffic Signal Control
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-This repository implements multi-agent deep reinforcement-learning algorithms for traffic-signal control in SUMO-simulated environments. It includes centralized and decentralized cooperation settings, fully connected and LSTM network layers, and IQL, IA2C, and stabilized IA2C (MA2C) methods.
+A research codebase for multi-agent deep reinforcement learning (DRL) for traffic-signal control in SUMO. It contains agent models, traffic environments, scenario data, configuration files, historical experiment artifacts, and utilities for inspecting and comparing results.
 
-## Environments
+> **Repository status:** The current checkout does not contain the root-level `main.py` entry point used by the original training and evaluation workflow. As a result, training and evaluation commands cannot run from this checkout until that entry point is restored. The analysis tools described below can be used independently with existing artifacts or supplied result files.
 
-The project documents three traffic environments:
+## Methods and scenarios
 
-- A six-intersection benchmark network.
-- A 5 × 5 traffic grid.
-- A modified Monaco traffic network with 30 signalized intersections.
+The code and configurations cover:
 
-Environment files and configuration templates are organized in [`small_grid/`](small_grid/), [`large_grid/`](large_grid/), [`real_net/`](real_net/), and [`config/`](config/).
+- **Greedy** action selection and independent Q-learning variants (**IQL-L** and **IQL-D**).
+- **IA2C** (Independent Advantage Actor-Critic) and **MA2C** (Multi-Agent Advantage Actor-Critic).
+- SUMO environments for a small grid, a larger grid, and a real-world network.
 
-## Requirements and setup
+Relevant directories include [`agents/`](agents/), [`envs/`](envs/), [`config/`](config/), [`small_grid/`](small_grid/), [`large_grid/`](large_grid/), and [`real_net/`](real_net/). Configuration files specify the agent, scenario, model settings, traffic demand, and evaluation seeds.
 
-The original training environment specifies Python 3.5, TensorFlow 1.12.0, and SUMO 1.1.0 or later. Install the project dependencies using [`setup_mac.sh`](setup_mac.sh) or [`setup_ubuntu.sh`](setup_ubuntu.sh). The original code targets SUMO >= 1.1.0; consult the upstream [`sumo-0.32.0` branch](https://github.com/cts198859/deeprl_signal_control/tree/sumo-0.32.0) if you need that older SUMO release.
+## Requirements
+
+The original implementation uses a legacy software stack: Python 3.5, TensorFlow 1.12, and SUMO 1.1 or later. These versions may require an isolated environment and are not recommended for a system-wide installation. The historical setup scripts are [`setup_ubuntu.sh`](setup_ubuntu.sh) and [`setup_mac.sh`](setup_mac.sh); review them and your platform's SUMO installation instructions before running them. SUMO's `tools` directory must be available through `SUMO_HOME` and `PYTHONPATH` for code that imports SUMO tools.
+
+The experiment-analysis Python scripts use modern Python features and should be run with Python 3.9 or newer. Some plotting utilities optionally use Matplotlib. See [`experiments/README.md`](experiments/README.md) for analysis-script requirements and workflows.
 
 ## Training and evaluation
 
-Prepare the selected environment files and a configuration file in [`config/`](config/) before running. The commands documented by the project are:
+The original workflow expects a root-level `main.py`, which is absent from this repository's current checkout. Once that entry point and a compatible legacy environment are available, the documented invocation pattern is:
 
 ```bash
-# Train an agent (ia2c, ma2c, iqll, or iqld)
-python3 main.py --base-dir [base_dir]/[agent] train \
-  --config-dir [config_dir] --test-mode no_test
+# Train an agent using the selected configuration directory
+python main.py --base-dir ./runs/ma2c train \
+  --config-dir ./config --test-mode no_test
 
-# View training logs
- tensorboard --logdir=[base_dir]/log
-
-# Evaluate one or more trained agents on held-out seeds
-python3 main.py --base-dir [base_dir] evaluate \
-  --agents [agents] --evaluation-seeds [seeds]
+# Evaluate a trained agent on held-out seeds
+python main.py --base-dir ./runs evaluate \
+  --agents ma2c --evaluation-seeds 10000 20000
 ```
 
-Evaluation seeds should be distinct from training seeds. The project documents `default`, `stochastic`, and `deterministic` evaluation policy types; deterministic inference for an on-policy A2C agent may affect performance. See the [original usage notes](README.md#usages) and environment configuration files for details. To launch the SUMO GUI for a demo, add `--demo` to an evaluation command.
+Choose a configuration that matches the agent and scenario you intend to run. Keep evaluation seeds separate from training seeds. The example commands are included to document the original interface; they are not runnable in this checkout until `main.py` is restored.
 
-## Experiment analysis tools
+## Analyze existing results
 
-The [`experiments/`](experiments/) directory contains run artifacts and two helper scripts. They analyze artifacts/results; they do not create missing evaluation data or establish that a scientific claim is true.
-
-### Run, parse, plot, and audit artifacts
-
-[`experiments/run_experiment.py`](experiments/run_experiment.py) can launch the repository's documented training/evaluation commands, parse numeric CSV/text logs, plot available metrics, and write a qualitative `evidence_report.md`.
+Audit artifacts without launching training or evaluation:
 
 ```bash
-# Audit existing files only; do not launch training/evaluation
 python experiments/run_experiment.py \
   --base-dir experiments --skip-train --skip-evaluate
-
-# Request a training/evaluation run and then analyze its outputs
-python experiments/run_experiment.py \
-  --agent ma2c --scenario large --seeds 11 22 33
 ```
 
-The launcher expects a root-level `main.py` as described in the original project instructions. If it is unavailable in your checkout, use the analysis-only mode or restore the project's entry point first. Matplotlib is optional; without it, CSV parsing and the evidence report still work. The evidence audit uses heuristic file/text matching. “Evidence found” is an inventory status, not proof of completed runs, fair comparisons, convergence, or improved traffic performance.
-
-### Compare a learned controller with baselines
-
-[`experiments/compare_baselines.py`](experiments/compare_baselines.py) analyzes a CSV of **actual per-seed evaluation results**. It pairs the learned method with fixed-time, adaptive, and MaxPressure controller rows, checks available matching context, and writes `paired_results.csv`, `summary.csv`, and `report.md`.
-
-The input needs one row per controller and evaluation seed, including an algorithm label, a seed, and metric columns. For example:
-
-```csv
-algorithm,seed,scenario,demand_id,simulator,simulator_version,config_hash,mean_travel_time,mean_waiting_time,mean_queue_length,throughput
-ma2c,11,large,weekday,SUMO,1.1,abc123,120,25,8,900
-fixed_time,11,large,weekday,SUMO,1.1,abc123,150,35,12,850
-adaptive,11,large,weekday,SUMO,1.1,abc123,140,31,10,870
-maxpressure,11,large,weekday,SUMO,1.1,abc123,130,28,9,890
-```
-
-Run the comparison with:
+Compare a learned controller against baseline results from a CSV containing **actual per-seed measurements**:
 
 ```bash
-python experiments/compare_baselines.py --input evaluation.csv
+python experiments/compare_baselines.py --input evaluation.csv \
+  --learned ma2c --baselines fixed_time adaptive maxpressure
 ```
 
-Use the labels in your CSV with `--learned` and `--baselines` if they differ from the defaults. The default metrics are travel time, waiting time, queue length, and throughput. Lower is treated as better for the first three; throughput is treated as higher-is-better. Specify other directions with `--higher-is-better`. Percentage improvements and sample standard deviations are computed across unambiguously paired seeds; a single seed has no sample standard deviation. Missing baseline results are never fabricated.
+The comparison tool pairs rows by seed and available context, then writes paired results, a summary, and a report. Its default metrics are travel time, waiting time, queue length, and throughput. Lower is treated as better for the first three and higher as better for throughput. Provide matching scenario, demand, network, simulator/version, and configuration metadata wherever possible. Missing baseline results are never fabricated; the report's metadata checks do not prove that an experiment was fair or correctly executed.
 
-For a meaningful fairness check, provide and match context columns such as `scenario`, `demand_id` (or `demand_file`), `network`, `simulator`, `simulator_version`, and `config_hash`, in addition to `seed`. Matching metadata helps identify mismatches but does not prove that the simulator was run correctly or that all other conditions were equivalent. Review the generated report and underlying per-seed results before making claims.
+For input validation, environment summaries, and other analysis workflows, see [`experiments/README.md`](experiments/README.md). Analysis scripts inspect supplied files; they do not create missing experiment evidence or establish scientific conclusions on their own.
 
-The helper scripts use modern Python features and should be run with Python 3.9 or newer. This is separate from the legacy Python/TensorFlow version specified for the original training code.
+## Reproducibility
 
-## Reproducibility and interpretation
+For meaningful comparisons, keep the network, traffic demand, simulator and version, controller settings, metric definitions, and evaluation seeds consistent. Preserve configuration files, checkpoints, logs, and per-seed results, and document metric units and aggregation methods. Inspect the underlying runs before interpreting summary statistics or making performance claims.
 
-For comparisons, keep the network, traffic demand, simulator version, evaluation policy, and evaluation seeds consistent across controllers. Preserve configuration files, checkpoints/policies, logs, and per-seed results. Report metric definitions and units. Do not infer statistical significance or general performance from plots, filenames, or aggregate values alone.
-
-The repository's historical reproducibility discussion and reference training plots are below. They describe the original project's experiments and should not be confused with new results produced by the analysis tools.
+The repository includes historical experiment artifacts. They are not results of new runs, and filenames, plots, or aggregate values alone are not proof of improved traffic performance or statistical significance.
 
 ## Citation
 
-If you use the project in research, cite the paper “Multi-Agent Deep Reinforcement Learning for Large-Scale Traffic Signal Control”:
+If you use this project in research, cite the paper:
+
+> T. Chu, J. Wang, L. Codecà, and Z. Li, “Multi-Agent Deep Reinforcement Learning for Large-Scale Traffic Signal Control,” *IEEE Transactions on Intelligent Transportation Systems*, 2019.
 
 ```bibtex
 @article{chu2019multi,
@@ -102,3 +79,5 @@ If you use the project in research, cite the paper “Multi-Agent Deep Reinforce
   publisher={IEEE}
 }
 ```
+
+This project is distributed under the [MIT License](LICENSE).
