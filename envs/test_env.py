@@ -7,37 +7,60 @@ class GymEnv:
     """A normalized Gymnasium environment wrapper."""
 
     def __init__(self, name: str, max_steps: int = 1000):
+        if max_steps <= 0:
+            raise ValueError("max_steps must be positive")
+
         self.env = gym.make(name)
 
-        # Environment dimensions
+        #  dimensions
         self.n_a = self.env.action_space.n
         self.n_a_ls = [self.n_a]
 
         self.n_s = self.env.observation_space.shape[0]
         self.n_s_ls = [self.n_s]
 
-        # Agent configuration
+        #  configuration..
         self.agent = "iqld"
         self.T = max_steps
         self.t = 0
 
-        # Observation normalization
-        s_min = np.asarray(self.env.observation_space.low, dtype=np.float64)
-        s_max = np.asarray(self.env.observation_space.high, dtype=np.float64)
+        # Precompute 
+        low = np.asarray(
+            self.env.observation_space.low,
+            dtype=np.float64,
+        )
+        high = np.asarray(
+            self.env.observation_space.high,
+            dtype=np.float64,
+        )
 
-        self.s_mean = (s_min + s_max) / 2
-        self.s_scale = (s_max - s_min) / 2
+        finite_bounds = np.isfinite(low) & np.isfinite(high)
 
-        self.s_scale = np.where(
-            np.isfinite(self.s_scale) & (self.s_scale > 0),
-            self.s_scale,
+        self.s_mean = np.where(
+            finite_bounds,
+            (low + high) / 2.0,
+            0.0,
+        )
+
+        scale = np.where(
+            finite_bounds,
+            (high - low) / 2.0,
+            1.0,
+        )
+
+        valid_scale = np.isfinite(scale) & (scale > 0)
+
+        self.s_inv_scale = np.where(
+            valid_scale,
+            1.0 / np.where(valid_scale, scale, 1.0),
             1.0,
         )
 
     def _scale_observation(self, observation):
         """Normalize observations."""
         observation = np.asarray(observation, dtype=np.float64)
-        return (observation - self.s_mean) / self.s_scale
+
+        return (observation - self.s_mean) * self.s_inv_scale
 
     def reset(self, seed: int | None = None):
         """Reset the environment."""
@@ -45,7 +68,9 @@ class GymEnv:
 
         observation, info = self.env.reset(seed=seed)
 
-        return [self._scale_observation(observation)]
+        return [
+            self._scale_observation(observation)
+        ]
 
     def step(self, action):
         """Execute one environment transition."""
@@ -55,15 +80,14 @@ class GymEnv:
 
         self.t += 1
 
-        # Enforce maximum episode length
-        truncated = truncated or self.t >= self.T
+        terminated = bool(terminated)
+        truncated = bool(truncated or self.t >= self.T)
 
         observation = self._scale_observation(observation)
-        done = terminated or truncated
 
         return (
-            np.array([observation]),
-            np.array([reward]),
+            observation[None, :],
+            np.asarray([reward]),
             terminated,
             truncated,
             info,
