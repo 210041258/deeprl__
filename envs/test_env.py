@@ -1,39 +1,78 @@
+
 import gymnasium as gym
 import numpy as np
 
 
 class GymEnv:
-    def __init__(self, name):
-        env = gym.make(name)
-        self.n_a = env.action_space.n
+    """A normalized Gymnasium environment wrapper."""
+
+    def __init__(self, name: str, max_steps: int = 1000):
+        self.env = gym.make(name)
+
+        # Environment dimensions
+        self.n_a = self.env.action_space.n
         self.n_a_ls = [self.n_a]
-        self.n_s = env.observation_space.shape[0]
+
+        self.n_s = self.env.observation_space.shape[0]
         self.n_s_ls = [self.n_s]
-        self.agent = 'iqld'
-        self.T = 1000
-        s_min = np.array(env.observation_space.low)
-        s_max = np.array(env.observation_space.high)
-        s_mean, s_scale = .5 * (s_min + s_max), .5 * (s_max - s_min)
+
+        # Agent configuration
+        self.agent = "iqld"
+        self.T = max_steps
         self.t = 0
 
-        def scale_ob(ob):
-            return (np.array(ob) - s_mean) / s_scale
+        # Observation normalization
+        s_min = np.asarray(self.env.observation_space.low, dtype=np.float64)
+        s_max = np.asarray(self.env.observation_space.high, dtype=np.float64)
 
-        def reset():
-            self.t = 0
-            return [scale_ob(env.reset())]
+        self.s_mean = (s_min + s_max) / 2
+        self.s_scale = (s_max - s_min) / 2
 
-        def step(action):
-            ob, r, done, info = env.step(action[0])
-            self.t += 1
-            if self.t >= self.T:
-                done = True
-            return np.array([scale_ob(np.ravel(ob))]), np.array([r]), done, r
+        self.s_scale = np.where(
+            np.isfinite(self.s_scale) & (self.s_scale > 0),
+            self.s_scale,
+            1.0,
+        )
 
-        def terminate():
-            return
+    def _scale_observation(self, observation):
+        """Normalize observations."""
+        observation = np.asarray(observation, dtype=np.float64)
+        return (observation - self.s_mean) / self.s_scale
 
-        self.seed = env.seed
-        self.step = step
-        self.reset = reset
-        self.terminate = terminate
+    def reset(self, seed: int | None = None):
+        """Reset the environment."""
+        self.t = 0
+
+        observation, info = self.env.reset(seed=seed)
+
+        return [self._scale_observation(observation)]
+
+    def step(self, action):
+        """Execute one environment transition."""
+        observation, reward, terminated, truncated, info = (
+            self.env.step(action[0])
+        )
+
+        self.t += 1
+
+        # Enforce maximum episode length
+        truncated = truncated or self.t >= self.T
+
+        observation = self._scale_observation(observation)
+        done = terminated or truncated
+
+        return (
+            np.array([observation]),
+            np.array([reward]),
+            terminated,
+            truncated,
+            info,
+        )
+
+    def seed(self, seed: int | None = None):
+        """Set the environment random seed."""
+        self.env.reset(seed=seed)
+
+    def terminate(self):
+        """Close the environment."""
+        self.env.close()
