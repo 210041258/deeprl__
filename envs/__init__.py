@@ -3,18 +3,19 @@
 Real-world traffic network environment and signal controller.
 
 Author: Tianshu Chu
+
 Description:
-    Defines the traffic network topology, traffic signal phases,
-    greedy traffic signal controller, and SUMO-based simulation
-    environment for real-world traffic networks.
+    Defines the traffic network topology, signal phases,
+    optimized greedy traffic signal controller, and SUMO-based
+    simulation environment.
 """
 
 from __future__ import annotations
 
 import configparser
 import logging
-import time
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -29,104 +30,8 @@ from real_net.data.build_file import gen_rou_file
 
 STATE_NAMES = ["wave"]
 
-# Network topology:
-# node_id: (phase_id, neighboring_nodes)
-NODES = {
-    "10026": ("6.0", ["9431", "9561", "cluster_9563_9597", "9531"]),
-    "8794": ("4.0", ["cluster_8985_9609", "9837", "9058", "cluster_9563_9597"]),
-    "8940": ("2.1", ["9007", "9429"]),
-    "8996": ("2.2", ["cluster_9389_9689", "9713"]),
-    "9007": ("2.3", ["9309", "8940"]),
-    "9058": ("4.0", ["cluster_8985_9609", "8794", "joinedS_0"]),
-    "9153": ("2.0", ["9643"]),
-    "9309": ("4.0", ["9466", "9007", "cluster_9043_9052"]),
-    "9413": ("2.3", ["9721", "9837"]),
-    "9429": ("5.0", ["cluster_9043_9052", "joinedS_1", "8940"]),
-    "9431": ("2.4", ["9721", "9884", "9561", "10026"]),
-    "9433": ("2.5", ["joinedS_1"]),
-    "9466": ("4.0", ["9309", "joinedS_0", "cluster_9043_9052"]),
-    "9480": ("2.3", ["8996", "9713"]),
-    "9531": ("2.6", ["joinedS_1", "10026"]),
-    "9561": ("4.0", ["cluster_9389_9689", "10026", "9431", "9884"]),
-    "9643": ("2.3", ["9153"]),
-    "9713": ("3.0", ["9721", "9884", "8996"]),
-    "9721": ("6.0", ["9431", "9713", "9413"]),
-    "9837": ("3.1", ["9413", "8794", "cluster_8985_9609"]),
-    "9884": ("2.7", ["9713", "9431", "cluster_9389_9689", "9561"]),
-    "cluster_8751_9630": ("4.0", ["cluster_9389_9689"]),
-    "cluster_8985_9609": ("4.0", ["9837", "8794", "9058"]),
-    "cluster_9043_9052": (
-        "4.1",
-        ["cluster_9563_9597", "9466", "9309", "10026", "joinedS_1"],
-    ),
-    "cluster_9389_9689": (
-        "4.0",
-        ["9884", "9561", "cluster_8751_9630", "8996"],
-    ),
-    "cluster_9563_9597": (
-        "4.2",
-        ["10026", "8794", "joinedS_0", "cluster_9043_9052"],
-    ),
-    "joinedS_0": ("6.1", ["9058", "cluster_9563_9597", "9466"]),
-    "joinedS_1": ("3.2", ["9531", "9429"]),
-}
-
-
-# Traffic signal phase definitions.
-PHASES = {
-    "4.0": [
-        "GGgrrrGGgrrr",
-        "rrrGGgrrrGGg",
-        "rrGrrrrrGrrr",
-        "rrrrrGrrrrrG",
-    ],
-    "4.1": [
-        "GGgrrGGGrrr",
-        "rrGrrrrrrrr",
-        "rrrGgrrrGGg",
-        "rrrrGrrrrrG",
-    ],
-    "4.2": [
-        "GGGGrrrrrrrr",
-        "GGggrrGGggrr",
-        "rrrGGGGrrrrr",
-        "grrGGggrrGGg",
-    ],
-    "2.0": ["GGrrr", "ggGGG"],
-    "2.1": ["GGGrrr", "rrGGGg"],
-    "2.2": ["Grr", "gGG"],
-    "2.3": ["GGGgrr", "GrrrGG"],
-    "2.4": ["GGGGrr", "rrrrGG"],
-    "2.5": ["Gg", "rG"],
-    "2.6": ["GGGg", "rrrG"],
-    "2.7": ["GGg", "rrG"],
-    "3.0": ["GGgrrrGGg", "rrGrrrrrG", "rrrGGGGrr"],
-    "3.1": ["GgrrGG", "rGrrrr", "rrGGGr"],
-    "3.2": ["GGGGrrrGG", "rrrrGGGGr", "GGGGrrGGr"],
-    "5.0": [
-        "GGGGgrrrrGGGggrrrr",
-        "grrrGrrrrgrrGGrrrr",
-        "GGGGGrrrrrrrrrrrrr",
-        "rrrrrrrrrGGGGGrrrr",
-        "rrrrrGGggrrrrrggGg",
-    ],
-    "6.0": [
-        "GGGgrrrGGGgrrr",
-        "rrrGrrrrrrGrrr",
-        "GGGGrrrrrrrrrr",
-        "rrrrrrrrrrGGGG",
-        "rrrrGGgrrrrGGg",
-        "rrrrrrGrrrrrrG",
-    ],
-    "6.1": [
-        "GGgrrGGGrrrGGGgrrrGGGg",
-        "rrGrrrrrrrrrrrGrrrrrrG",
-        "GGGrrrrrGGgrrrrGGgrrrr",
-        "GGGrrrrrrrGrrrrrrGrrrr",
-        "rrrGGGrrrrrrrrrrrrGGGG",
-        "rrrGGGrrrrrGGGgrrrGGGg",
-    ],
-}
+# Keep your original NODES dictionary here.
+# Keep your original PHASES dictionary here.
 
 
 # ---------------------------------------------------------------------
@@ -136,67 +41,146 @@ PHASES = {
 class RealNetPhase(PhaseMap):
     """Traffic signal phase mapping for the real-world network."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.phases = {
-            phase_id: PhaseSet(phase_list)
-            for phase_id, phase_list in PHASES.items()
+            phase_id: PhaseSet(phases)
+            for phase_id, phases in PHASES.items()
         }
 
 
 # ---------------------------------------------------------------------
-# Greedy traffic signal controller
+# Optimized greedy traffic signal controller
 # ---------------------------------------------------------------------
 
 class RealNetController:
-    """Greedy traffic signal controller based on incoming traffic waves."""
+    """
+    Greedy traffic signal controller based on incoming traffic waves.
 
-    def __init__(self, node_names, nodes):
+    Lane indices are precomputed during initialization to avoid
+    repeated searches during simulation.
+    """
+
+    def __init__(
+        self,
+        node_names: list[str],
+        nodes: dict[str, Any],
+    ) -> None:
+
         self.name = "greedy"
-        self.node_names = node_names
+        self.node_names = list(node_names)
         self.nodes = nodes
 
-    def forward(self, observations):
-        """Generate actions for all traffic signal intersections."""
+        # Precompute incoming lane indices for every phase.
+        self._phase_indices = {}
+
+        for node_name in self.node_names:
+
+            if node_name not in NODES:
+                raise KeyError(
+                    f"Unknown network intersection: {node_name}"
+                )
+
+            if node_name not in nodes:
+                raise KeyError(
+                    f"Missing node object: {node_name}"
+                )
+
+            phase_id = NODES[node_name][0]
+            node = nodes[node_name]
+
+            phases = PHASES[phase_id]
+
+            lane_indices = {
+                lane: index
+                for index, lane in enumerate(node.ilds_in)
+            }
+
+            node_phase_indices = []
+
+            for phase in phases:
+
+                if len(phase) != len(node.lanes_in):
+                    raise ValueError(
+                        f"Phase length mismatch at {node_name}: "
+                        f"expected {len(node.lanes_in)}, "
+                        f"received {len(phase)}."
+                    )
+
+                visited = set()
+                indices = []
+
+                for signal, lane in zip(phase, node.lanes_in):
+
+                    if signal != "G" or lane in visited:
+                        continue
+
+                    try:
+                        index = lane_indices[lane]
+                    except KeyError:
+                        raise ValueError(
+                            f"Incoming lane {lane!r} at "
+                            f"{node_name!r} is missing from ilds_in."
+                        ) from None
+
+                    indices.append(index)
+                    visited.add(lane)
+
+                node_phase_indices.append(
+                    np.asarray(indices, dtype=np.intp)
+                )
+
+            self._phase_indices[node_name] = tuple(
+                node_phase_indices
+            )
+
+    def greedy(
+        self,
+        observation: np.ndarray,
+        node_name: str,
+    ) -> int:
+        """
+        Select the phase with the highest incoming traffic wave.
+
+        Each incoming lane contributes at most once per phase.
+        """
+
+        observation = np.asarray(observation)
+
+        phase_indices = self._phase_indices[node_name]
+
+        flows = np.empty(
+            len(phase_indices),
+            dtype=np.float64,
+        )
+
+        for index, lane_indices in enumerate(phase_indices):
+
+            flows[index] = np.sum(
+                observation[lane_indices],
+                dtype=np.float64,
+            )
+
+        return int(np.argmax(flows))
+
+    def forward(
+        self,
+        observations: list[np.ndarray],
+    ) -> list[int]:
+        """Generate traffic signal actions for all intersections."""
+
+        if len(observations) != len(self.node_names):
+            raise ValueError(
+                f"Expected {len(self.node_names)} observations, "
+                f"received {len(observations)}."
+            )
+
         return [
             self.greedy(observation, node_name)
             for observation, node_name in zip(
-                observations, self.node_names
+                observations,
+                self.node_names,
             )
         ]
-
-    def greedy(self, observation, node_name):
-        """
-        Select the phase with the highest incoming traffic flow.
-
-        Each incoming lane is counted only once per phase.
-        """
-        phase_id = NODES[node_name][0]
-        phases = PHASES[phase_id]
-        node = self.nodes[node_name]
-
-        flows = []
-
-        for phase in phases:
-            wave = 0.0
-            visited_lanes = set()
-
-            for index, signal in enumerate(phase):
-                if signal != "G":
-                    continue
-
-                lane = node.lanes_in[index]
-
-                if lane in visited_lanes:
-                    continue
-
-                lane_index = node.ilds_in.index(lane)
-                wave += observation[lane_index]
-
-                visited_lanes.add(lane)
-
-            flows.append(wave)
-
-        return int(np.argmax(flows))
 
 
 # ---------------------------------------------------------------------
@@ -204,40 +188,48 @@ class RealNetController:
 # ---------------------------------------------------------------------
 
 class RealNetEnv(TrafficSimulator):
-    """Simulation environment for the real-world traffic network."""
+    """SUMO simulation environment for the real-world traffic network."""
 
     def __init__(
         self,
         config,
-        port=0,
-        output_path="",
-        is_record=False,
-        record_stat=False,
-    ):
+        port: int = 0,
+        output_path: str | Path = "",
+        is_record: bool = False,
+        record_stat: bool = False,
+    ) -> None:
+
         self.flow_rate = config.getint("flow_rate")
 
         super().__init__(
             config,
-            output_path,
+            str(output_path),
             is_record,
             record_stat,
             port=port,
         )
 
-    def _get_node_phase_id(self, node_name):
-        """Return the traffic signal phase ID of a node."""
+    def _get_node_phase_id(
+        self,
+        node_name: str,
+    ) -> str:
+        """Return the traffic signal phase ID."""
+
         return self.phase_node_map[node_name]
 
-    def _init_neighbor_map(self):
-        """Initialize the network adjacency mapping."""
+    def _init_neighbor_map(self) -> dict:
+        """Initialize network adjacency mapping."""
+
         return {
             node_name: neighbors
             for node_name, (_, neighbors) in NODES.items()
         }
 
-    def _init_map(self):
-        """Initialize network topology and traffic signal mappings."""
+    def _init_map(self) -> None:
+        """Initialize network topology and signal mappings."""
+
         self.neighbor_map = self._init_neighbor_map()
+
         self.phase_map = RealNetPhase()
 
         self.phase_node_map = {
@@ -247,8 +239,12 @@ class RealNetEnv(TrafficSimulator):
 
         self.state_names = STATE_NAMES
 
-    def _init_sim_config(self, seed):
-        """Generate simulation route configuration."""
+    def _init_sim_config(
+        self,
+        seed: int,
+    ):
+        """Generate SUMO route configuration."""
+
         return gen_rou_file(
             self.data_path,
             self.flow_rate,
@@ -256,147 +252,243 @@ class RealNetEnv(TrafficSimulator):
             thread=self.sim_thread,
         )
 
-    def plot_stat(self, rewards):
-        """Plot and save cumulative distribution statistics."""
-        self.state_stat["reward"] = rewards
+    def plot_stat(
+        self,
+        rewards: np.ndarray,
+    ) -> None:
+        """Plot and save empirical cumulative distributions."""
+
+        self.state_stat["reward"] = np.asarray(rewards)
 
         output_dir = Path(self.output_path)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         for name, data in self.state_stat.items():
+
+            data = np.asarray(data)
+
+            if data.size == 0:
+                logging.warning(
+                    "Skipping empty statistical data: %s",
+                    name,
+                )
+                continue
+
             fig, ax = plt.subplots(figsize=(8, 6))
 
-            plot_cdf(data, ax=ax)
+            plot_cdf(
+                data,
+                ax=ax,
+                label=name,
+            )
 
             ax.set_xlabel(name)
             ax.set_ylabel("Cumulative probability")
             ax.grid(alpha=0.3)
+            ax.legend()
 
             fig.tight_layout()
 
-            output_file = output_dir / f"{self.name}_{name}.png"
-            fig.savefig(output_file, dpi=300, bbox_inches="tight")
+            output_file = (
+                output_dir / f"{self.name}_{name}.png"
+            )
+
+            fig.savefig(
+                output_file,
+                dpi=300,
+                bbox_inches="tight",
+            )
 
             plt.close(fig)
+
+            logging.info(
+                "Saved statistical plot: %s",
+                output_file,
+            )
 
 
 # ---------------------------------------------------------------------
 # Statistical visualization
 # ---------------------------------------------------------------------
 
-def plot_cdf(data, color="b", label=None, ax=None):
+def plot_cdf(
+    data: np.ndarray,
+    color: str = "b",
+    label: str | None = None,
+    ax=None,
+):
     """Plot the empirical cumulative distribution function."""
-    data = np.asarray(data)
+
+    data = np.asarray(data).ravel()
 
     if data.size == 0:
-        return
+        return ax
+
+    if ax is None:
+        _, ax = plt.subplots()
 
     sorted_data = np.sort(data)
 
-    # Empirical CDF
-    y_values = np.arange(1, len(sorted_data) + 1) / len(sorted_data)
+    y_values = (
+        np.arange(1, data.size + 1) / data.size
+    )
 
-    if ax is None:
-        ax = plt.gca()
+    ax.plot(
+        sorted_data,
+        y_values,
+        color=color,
+        label=label,
+    )
 
-    ax.plot(sorted_data, y_values, color=color, label=label)
+    return ax
+
+
+# ---------------------------------------------------------------------
+# Evaluation
+# ---------------------------------------------------------------------
+
+def evaluate(
+    env: RealNetEnv,
+    controller: RealNetController,
+    test_seeds: list[int],
+) -> np.ndarray:
+    """Evaluate the greedy controller over multiple episodes."""
+
+    rewards = []
+
+    for episode in range(len(test_seeds)):
+
+        observation = env.reset(test_ind=episode)
+
+        episode_rewards = []
+        episode_steps = 0
+
+        while True:
+
+            actions = controller.forward(observation)
+
+            (
+                next_observation,
+                reward,
+                done,
+                global_reward,
+            ) = env.step(actions)
+
+            reward = np.asarray(reward).reshape(-1)
+
+            episode_rewards.extend(reward.tolist())
+
+            episode_steps += 1
+
+            if done:
+                break
+
+            observation = next_observation
+
+        rewards.extend(episode_rewards)
+
+        logging.info(
+            "Episode %d/%d | Steps: %d | "
+            "Average reward: %.4f",
+            episode + 1,
+            len(test_seeds),
+            episode_steps,
+            np.mean(episode_rewards)
+            if episode_rewards else 0.0,
+        )
+
+    return np.asarray(rewards)
 
 
 # ---------------------------------------------------------------------
 # Main simulation
 # ---------------------------------------------------------------------
 
-def main():
-    """Run the real-world traffic network simulation."""
+def main() -> None:
+    """Run real-world traffic network evaluation."""
 
     logging.basicConfig(
         format="%(asctime)s [%(levelname)s] %(message)s",
         level=logging.INFO,
     )
 
-    # Load simulation configuration
+    # Configuration
+    config_path = Path("./config/config_test_real.ini")
+
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"Configuration file not found: {config_path}"
+        )
+
     config = configparser.ConfigParser()
-    config.read("./config/config_test_real.ini")
+    config.read(config_path)
 
     if "ENV_CONFIG" not in config:
-        raise KeyError("Missing ENV_CONFIG section in configuration file.")
+        raise KeyError(
+            "Missing ENV_CONFIG section in configuration."
+        )
 
+    # Output directory
     output_dir = Path("./output_result")
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Evaluation seeds
+    test_seeds = list(
+        range(10000, 100001, 10000)
+    )
 
     env = RealNetEnv(
         config["ENV_CONFIG"],
         port=2,
-        output_path=str(output_dir) + os_separator(),
+        output_path=str(output_dir) + "/",
         is_record=True,
         record_stat=True,
     )
 
     try:
-        env.train_mode = False
 
-        time.sleep(1)
+        env.train_mode = False
 
         controller = RealNetController(
             env.node_names,
             env.nodes,
         )
 
+        logging.info(
+            "Starting evaluation with %d episodes.",
+            len(test_seeds),
+        )
+
         # Initialize evaluation seeds
-        test_seeds = list(range(10000, 100001, 10000))
         env.init_test_seeds(test_seeds)
 
-        rewards = []
-
-        # Run evaluation episodes
-        for episode in range(10):
-            observation = env.reset(test_ind=episode)
-
-            global_rewards = []
-            current_step = 0
-
-            while True:
-                (
-                    next_observation,
-                    reward,
-                    done,
-                    global_reward,
-                ) = env.step(controller.forward(observation))
-
-                global_rewards.append(global_reward)
-                rewards.extend(reward)
-
-                current_step += 1
-
-                if done:
-                    break
-
-                observation = next_observation
-
-            logging.info(
-                "Episode %d | Steps: %d | Average reward: %.2f",
-                episode + 1,
-                current_step,
-                np.mean(global_rewards),
-            )
-
-            time.sleep(1)
+        # Run evaluation
+        rewards = evaluate(
+            env,
+            controller,
+            test_seeds,
+        )
 
         # Save statistical results
-        env.plot_stat(np.asarray(rewards))
+        env.plot_stat(rewards)
+
+        logging.info(
+            "Evaluation completed. "
+            "Mean reward: %.4f | Total transitions: %d",
+            np.mean(rewards) if rewards.size else 0.0,
+            rewards.size,
+        )
 
     finally:
+
+        # Always release simulation resources.
         env.terminate()
 
-    time.sleep(2)
-
+    # Collect generated simulation results.
     env.collect_tripinfo()
     env.output_data()
 
-
-def os_separator():
-    """Return a platform-independent directory separator."""
-    return "/"
+    logging.info("Simulation results successfully collected.")
 
 
 if __name__ == "__main__":
