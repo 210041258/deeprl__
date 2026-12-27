@@ -1,635 +1,1355 @@
+
 """
-Traffic network simulator w/ defined sumo files
-@author: Tianshu Chu
+Traffic network simulator using SUMO network files.
+
+Original author: Tianshu Chu
+Refactored for safer lifecycle management,
+input validation, and clearer state/reward handling.
 """
+
+from __future__ import annotations
+
 import logging
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+from pathlib import Path
+from typing import Any, Sequence
+
 import numpy as np
 import pandas as pd
-import subprocess
-from sumolib import checkBinary
-import time
 import traci
-import xml.etree.cElementTree as ET
+from sumolib import checkBinary
+
 
 DEFAULT_PORT = 8000
 SEC_IN_MS = 1000
-
-# hard code real-net reward norm
 REALNET_REWARD_NORM = 20
 
+
 class PhaseSet:
-    def __init__(self, phases):
-        self.num_phase = len(phases)
-        self.num_lane = len(phases[0])
-        self.phases = phases
-        # self._init_phase_set()
+    """available traffic-light phases."""
+
+    def __init__(self, phases: Sequence[str]) -> None:
+        if not phases:
+            raise ValueError("At least one traffic-light phase is required.")
+
+        phase_lengths = {len(phase) for phase in phases}
+        if len(phase_lengths) != 1:
+            raise ValueError("All phases must have the same number of links.")
+
+        self.phases = list(phases)
+        self.num_phase = len(self.phases)
+        self.num_lane = len(self.phases[0])
+
+        self.red_lanes: list[list[int]] = []
+        self._init_phase_set()
 
     @staticmethod
-    def _get_phase_lanes(phase, signal='r'):
-        phase_lanes = []
-        for i, l in enumerate(phase):
-            if l == signal:
-                phase_lanes.append(i)
-        return phase_lanes
+    def _get_phase_lanes(
+        phase: str,
+        signal: str = "r",
+    ) -> list[int]:
+        return [
+            index
+            for index, signal_state in enumerate(phase)
+            if signal_state == signal
+        ]
 
-    def _init_phase_set(self):
-        self.red_lanes = []
-        # self.green_lanes = []
-        for phase in self.phases:
-            self.red_lanes.append(self._get_phase_lanes(phase))
-            # self.green_lanes.append(self._get_phase_lanes(phase, signal='G'))
+    def _init_phase_set(self) -> None:
+        self.red_lanes = [
+            self._get_phase_lanes(phase)
+            for phase in self.phases
+        ]
 
 
 class PhaseMap:
-    def __init__(self):
-        self.phases = {}
+    """ available signal configurations."""
 
-    def get_phase(self, phase_id, action):
-        # phase_type is either green or yellow
-        return self.phases[phase_id].phases[int(action)]
+    def __init__(self) -> None:
+        self.phases: dict[int, PhaseSet] = {}
 
-    def get_phase_num(self, phase_id):
+    def get_phase(self, phase_id: int, action: int) -> str:
+        phase_set = self.phases[phase_id]
+        action = int(action)
+
+        if not 0 <= action < phase_set.num_phase:
+            raise ValueError(
+                f"Invalid action {action} for phase ID {phase_id}. "
+                f"Valid actions: 0 to {phase_set.num_phase - 1}."
+            )
+
+        return phase_set.phases[action]
+
+    def get_phase_num(self, phase_id: int) -> int:
         return self.phases[phase_id].num_phase
 
-    def get_lane_num(self, phase_id):
-        # the lane number is link number
+    def get_lane_num(self, phase_id: int) -> int:
         return self.phases[phase_id].num_lane
 
-    def get_red_lanes(self, phase_id, action):
-        # the lane number is link number
-        return self.phases[phase_id].red_lanes[int(action)]
+    def get_red_lanes(self, phase_id: int, action: int) -> list[int]:
+        phase_set = self.phases[phase_id]
+        action = int(action)
+
+        if not 0 <= action < phase_set.num_phase:
+            raise ValueError(
+                f"Invalid action {action} for phase ID {phase_id}."
+            )
+
+        return phase_set.red_lanes[action]
 
 
 class Node:
-    def __init__(self, name, neighbor=[], control=False):
-        self.control = control # disabled
-        # self.edges_in = []  # for reward
-        self.lanes_in = []
-        self.ilds_in = [] # for state
-        self.fingerprint = [] # local policy
+    """local observation information."""
+
+    def __init__(
+        self,
+        name: str,
+        neighbor: Sequence[str] | None = None,
+        control: bool = False,
+    ) -> None:
         self.name = name
-        self.neighbor = neighbor
-        self.num_state = 0 # wave and wait should have the same dim
+        self.control = control
+        self.neighbor = list(neighbor) if neighbor is not None else []
+
+        self.lanes_in: list[str] = []
+        self.ilds_in: list[str] = []
+
+        self.fingerprint = np.array([], dtype=np.float32)
+        self.wave_state = np.array([], dtype=np.float32)
+        self.wait_state = np.array([], dtype=np.float32)
+
+        self.num_state = 0
         self.num_fingerprint = 0
-        self.wave_state = [] # local state
-        self.wait_state = [] # local state
-        # self.waits = [] 
+
         self.phase_id = -1
         self.n_a = 0
         self.prev_action = -1
 
 
 class TrafficSimulator:
-    def __init__(self, config, output_path, is_record, record_stats, port=0):
-        self.name = config.get('scenario')
-        self.seed = config.getint('seed')
-        self.control_interval_sec = config.getint('control_interval_sec')
-        self.yellow_interval_sec = config.getint('yellow_interval_sec')
-        self.episode_length_sec = config.getint('episode_length_sec')
-        self.T = np.ceil(self.episode_length_sec / self.control_interval_sec)
-        self.port = DEFAULT_PORT + port
-        self.sim_thread = port
-        self.obj = config.get('objective')
-        self.data_path = config.get('data_path')
-        self.agent = config.get('agent')
-        self.coop_gamma = config.getfloat('coop_gamma')
-        self.cur_episode = 0
-        self.norms = {'wave': config.getfloat('norm_wave'),
-                      'wait': config.getfloat('norm_wait')}
-        self.clips = {'wave': config.getfloat('clip_wave'),
-                      'wait': config.getfloat('clip_wait')}
-        self.coef_wait = config.getfloat('coef_wait')
+    """
+    Base SUMO traffic simulation environment.
+
+    Subclasses must implement:
+        _init_map()
+        _get_node_phase_id()
+        _init_sim_config()
+
+    Expected step interface:
+        state, reward, done, global_reward = env.step(action)
+    """
+
+    def __init__(
+        self,
+        config: Any,
+        output_path: str | Path,
+        is_record: bool,
+        record_stats: bool,
+        port: int = 0,
+    ) -> None:
+        self.name = config.get("scenario")
+        self.seed = config.getint("seed")
+
+        self.control_interval_sec = config.getint(
+            "control_interval_sec"
+        )
+        self.yellow_interval_sec = config.getint(
+            "yellow_interval_sec"
+        )
+        self.episode_length_sec = config.getint(
+            "episode_length_sec"
+        )
+
+        if self.control_interval_sec <= 0:
+            raise ValueError("control_interval_sec must be positive.")
+
+        if self.yellow_interval_sec < 0:
+            raise ValueError("yellow_interval_sec cannot be negative.")
+
+        if self.yellow_interval_sec >= self.control_interval_sec:
+            raise ValueError(
+                "yellow_interval_sec must be smaller than "
+                "control_interval_sec."
+            )
+
+        if self.episode_length_sec <= 0:
+            raise ValueError("episode_length_sec must be positive.")
+
+        self.T = int(
+            np.ceil(
+                self.episode_length_sec / self.control_interval_sec
+            )
+        )
+
+        self.port = DEFAULT_PORT + int(port)
+        self.sim_thread = int(port)
+
+        self.obj = config.get("objective")
+        self.data_path = config.get("data_path")
+        self.agent = config.get("agent")
+
+        self.coop_gamma = config.getfloat("coop_gamma")
+        self.coef_wait = config.getfloat("coef_wait")
+
+        self.norms = {
+            "wave": config.getfloat("norm_wave"),
+            "wait": config.getfloat("norm_wait"),
+        }
+
+        self.clips = {
+            "wave": config.getfloat("clip_wave"),
+            "wait": config.getfloat("clip_wait"),
+        }
+
+        for name, value in self.norms.items():
+            if value == 0:
+                raise ValueError(f"norm_{name} cannot be zero.")
+
         self.train_mode = True
-        test_seeds = config.get('test_seeds').split(',')
-        test_seeds = [int(s) for s in test_seeds]
+        self.cur_episode = 0
+        self.cur_sec = 0
+
+        self.sim = None
+        self.nodes: dict[str, Node] = {}
+        self.node_names: list[str] = []
+
+        self._sim_process: subprocess.Popen | None = None
+        self._terminated = True
+
+        test_seeds = [
+            int(value.strip())
+            for value in config.get("test_seeds").split(",")
+            if value.strip()
+        ]
+
+        # Initialize subclass-specific configuration first.
         self._init_map()
-        self.init_data(is_record, record_stats, output_path)
+
+        if self.neighbor_map is None:
+            raise ValueError("Subclass must initialize neighbor_map.")
+
+        if self.phase_map is None:
+            raise ValueError("Subclass must initialize phase_map.")
+
+        if self.state_names is None:
+            raise ValueError("Subclass must initialize state_names.")
+
+        self.init_data(
+            is_record=is_record,
+            record_stats=record_stats,
+            output_path=output_path,
+        )
+
         self.init_test_seeds(test_seeds)
+
+        # Start the initial simulator to discover the network nodes.
         self._init_sim(self.seed)
-        self._init_nodes()
+
+        try:
+            self._init_nodes()
+        except Exception:
+            self.terminate()
+            raise
+
+        # Keep the original initialization behavior: the initial SUMO
+        # process is closed. reset() starts the actual episode.
         self.terminate()
 
-    def _debug_traffic_step(self):
-        for node_name in self.node_names:
-            node = self.nodes[node_name]
-            phase = self.sim.trafficlight.getRedYellowGreenState(self.node_names[0])
-            cur_traffic = {'episode': self.cur_episode,
-                           'time_sec': self.cur_sec,
-                           'node': node_name,
-                           'action': node.prev_action,
-                           'phase': phase}
-            for i, ild in enumerate(node.ilds_in):
-                cur_name = 'lane%d_' % i
-                cur_traffic[cur_name + 'queue'] = self.sim.lane.getLastStepHaltingNumber(ild)
-                cur_traffic[cur_name + 'flow'] = self.sim.lane.getLastStepVehicleNumber(ild)
-                # cur_traffic[cur_name + 'wait'] = node.waits[i]
-            self.traffic_data.append(cur_traffic)
+    # 
+    # 
 
-    def _get_node_phase(self, action, node_name, phase_type):
-        node = self.nodes[node_name]
-        cur_phase = self.phase_map.get_phase(node.phase_id, action)
-        if phase_type == 'green':
-            return cur_phase
-        prev_action = node.prev_action
-        node.prev_action = action
-        if (prev_action < 0) or (action == prev_action):
-            return cur_phase
-        prev_phase = self.phase_map.get_phase(node.phase_id, prev_action)
-        switch_reds = []
-        switch_greens = []
-        for i, (p0, p1) in enumerate(zip(prev_phase, cur_phase)):
-            if (p0 in 'Gg') and (p1 == 'r'):
-                switch_reds.append(i)
-            elif (p0 in 'r') and (p1 in 'Gg'):
-                switch_greens.append(i)
-        if not len(switch_reds):
-            return cur_phase
-        yellow_phase = list(cur_phase)
-        for i in switch_reds:
-            yellow_phase[i] = 'y'
-        for i in switch_greens:
-            yellow_phase[i] = 'r'
-        return ''.join(yellow_phase)
+    def _init_map(self) -> None:
+        raise NotImplementedError
 
-    def _get_node_phase_id(self, node_name):
-        # needs to be overwriteen
-        raise NotImplementedError()
+    def _get_node_phase_id(self, node_name: str) -> int:
+        raise NotImplementedError
 
-    def _get_node_state_num(self, node):
-        assert len(node.lanes_in) == self.phase_map.get_lane_num(node.phase_id)
-        # wait / wave states for each lane
-        return len(node.ilds_in)
+    def _init_sim_config(self, seed: int) -> str:
+        raise NotImplementedError
 
-    def _get_state(self):
-        # hard code the state ordering as wave, wait, fp
-        state = []
-        # measure the most recent state
-        self._measure_state_step()
+    #
+    # Simulator 
+    # ------------------------------------------------------------------
 
-        # get the appropriate state vectors
-        for node_name in self.node_names:
-            node = self.nodes[node_name]
-            # wave is required in state
-            if self.agent == 'greedy':
-                state.append(node.wave_state)
-            elif self.agent == 'a2c':
-                if 'wait' in self.state_names:
-                    state.append(np.concatenate([node.wave_state, node.wait_state]))
-                else:
-                    state.append(node.wave_state)
-            else:
-                cur_state = [node.wave_state]
-                # include wave states of neighbors
-                for nnode_name in node.neighbor:
-                    if self.agent != 'ma2c':
-                        cur_state.append(self.nodes[nnode_name].wave_state)
-                    else:
-                        # discount the neigboring states
-                        cur_state.append(self.nodes[nnode_name].wave_state * self.coop_gamma)
-                # include wait state
-                if 'wait' in self.state_names:
-                    cur_state.append(node.wait_state)
-                # include fingerprints of neighbors
-                if self.agent == 'ma2c':
-                    for nnode_name in node.neighbor:
-                        cur_state.append(self.nodes[nnode_name].fingerprint)
-                state.append(np.concatenate(cur_state))
+    def _init_sim(
+        self,
+        seed: int,
+        gui: bool = False,
+    ) -> None:
+        """Start SUMO and establish a TraCI connection."""
 
-        if self.agent == 'a2c':
-            state = np.concatenate(state)
+        # an earlier connection open.
+        self.terminate()
 
-        # # clean up the state and fingerprint measurements
-        # for node in self.node_names:
-        #     self.nodes[node].state = np.zeros(self.nodes[node].num_state)
-        #     self.nodes[node].fingerprint = np.zeros(self.nodes[node].num_fingerprint)
-        return state
+        sumocfg_file = self._init_sim_config(seed)
 
-    def _init_nodes(self):
-        nodes = {}
+        app = "sumo-gui" if gui else "sumo"
+
+        command = [
+            checkBinary(app),
+            "-c",
+            str(sumocfg_file),
+            "--seed",
+            str(seed),
+            "--remote-port",
+            str(self.port),
+            "--no-step-log",
+            "True",
+            "--no-warnings",
+            "True",
+            "--duration-log.disable",
+            "True",
+        ]
+
+        teleport_time = (
+            300 if self.name == "real_net" else 600
+        )
+
+        command += [
+            "--time-to-teleport",
+            str(teleport_time),
+        ]
+
+        if self.is_record:
+            trip_file = (
+                Path(self.output_path)
+                / f"{self.name}_{self.agent}_trip.xml"
+            )
+            command += [
+                "--tripinfo-output",
+                str(trip_file),
+            ]
+
+        logging.info("Starting SUMO: %s", " ".join(command))
+
+        self._sim_process = subprocess.Popen(command)
+        self._terminated = False
+
+        try:
+            # SUMO needs a short time to establish its TraCI server.
+            time.sleep(2)
+            self.sim = traci.connect(port=self.port)
+        except Exception:
+            self.terminate()
+            raise
+
+    def terminate(self) -> None:
+        """Close the TraCI connection and stop the SUMO process."""
+
+        if self._terminated:
+            return
+
+        if self.sim is not None:
+            try:
+                self.sim.close()
+            except Exception:
+                logging.debug(
+                    "TraCI connection was already closed.",
+                    exc_info=True,
+                )
+            finally:
+                self.sim = None
+
+        process = self._sim_process
+
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logging.warning(
+                    "SUMO did not exit normally; terminating it."
+                )
+                process.terminate()
+
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+            self._sim_process = None
+
+        self._terminated = True
+
+    # ------------------------------------------------------------------
+    # Node and action initialization
+    # ------------------------------------------------------------------
+
+    def _init_nodes(self) -> None:
+        if self.sim is None:
+            raise RuntimeError("SUMO is not connected.")
+
+        nodes: dict[str, Node] = {}
+
         for node_name in self.sim.trafficlight.getIDList():
-            if node_name in self.neighbor_map:
-                neighbor = self.neighbor_map[node_name]
-            else:
-                logging.info('node %s can not be found!' % node_name)
-                neighbor = []
-            nodes[node_name] = Node(node_name,
-                                    neighbor=neighbor,
-                                    control=True)
-            # controlled lanes: l:j,i_k
-            lanes_in = self.sim.trafficlight.getControlledLanes(node_name)
-            nodes[node_name].lanes_in = lanes_in
-            # controlled edges: e:j,i
-            # lane ilds: ild:j,i_k for road ji, lane k.
-            # edges_in = []
-            ilds_in = []
-            for lane_name in lanes_in:
-                ild_name = lane_name
-                if ild_name not in ilds_in:
-                    ilds_in.append(ild_name)
-            # nodes[node_name].edges_in = edges_in
-            nodes[node_name].ilds_in = ilds_in
+            neighbors = self.neighbor_map.get(node_name, [])
+
+            if node_name not in self.neighbor_map:
+                logging.info(
+                    "Node %s has no neighbor-map entry.",
+                    node_name,
+                )
+
+            node = Node(
+                name=node_name,
+                neighbor=neighbors,
+                control=True,
+            )
+
+            lanes_in = self.sim.trafficlight.getControlledLanes(
+                node_name
+            )
+
+            node.lanes_in = list(lanes_in)
+
+            # Keep unique lane IDs while preserving their original order.
+            node.ilds_in = list(dict.fromkeys(lanes_in))
+
+            nodes[node_name] = node
+
         self.nodes = nodes
-        self.node_names = sorted(list(nodes.keys()))
-        s = 'Env: init %d node information:\n' % len(self.node_names)
+        self.node_names = sorted(nodes)
+
+        if not self.node_names:
+            raise RuntimeError(
+                "SUMO returned no traffic-light nodes."
+            )
+
+        logging.info(
+            "Initialized %d traffic-light nodes.",
+            len(self.node_names),
+        )
+
         for node in self.nodes.values():
-            s += node.name + ':\n'
-            s += '\tneigbor: %r\n' % node.neighbor
-            # s += '\tlanes_in: %r\n' % node.lanes_in
-            s += '\tilds_in: %r\n' % node.ilds_in
-            # s += '\tedges_in: %r\n' % node.edges_in
-        logging.info(s)
+            logging.debug(
+                "Node %s | neighbors=%s | incoming lanes=%s",
+                node.name,
+                node.neighbor,
+                node.ilds_in,
+            )
+
         self._init_action_space()
         self._init_state_space()
 
-    def _init_action_space(self):
-        # for local and neighbor coop level
+    def _init_action_space(self) -> None:
         self.n_a_ls = []
+
         for node_name in self.node_names:
             node = self.nodes[node_name]
+
             phase_id = self._get_node_phase_id(node_name)
             node.phase_id = phase_id
+
             node.n_a = self.phase_map.get_phase_num(phase_id)
             self.n_a_ls.append(node.n_a)
-        # for global coop level
-        self.n_a = np.prod(np.array(self.n_a_ls))
 
-    def _init_map(self):
-        # needs to be overwriteen
-        self.neighbor_map = None
-        self.phase_map = None
-        self.state_names = None
-        raise NotImplementedError()
+        self.n_a = int(np.prod(self.n_a_ls))
 
-    def _init_policy(self):
-        policy = []
-        for node_name in self.node_names:
-            phase_num = self.nodes[node_name].n_a
-            p = 1. / phase_num
-            policy.append(np.array([p] * phase_num))
-        return policy
-
-    def _init_sim(self, seed, gui=False):
-        sumocfg_file = self._init_sim_config(seed)
-        if gui:
-            app = 'sumo-gui'
-        else:
-            app = 'sumo'
-        command = [checkBinary(app), '-c', sumocfg_file]
-        command += ['--seed', str(seed)]
-        command += ['--remote-port', str(self.port)]
-        command += ['--no-step-log', 'True']
-        if self.name != 'real_net':
-            command += ['--time-to-teleport', '600'] # long teleport for safety
-        else:
-            command += ['--time-to-teleport', '300']
-        command += ['--no-warnings', 'True']
-        command += ['--duration-log.disable', 'True']
-        # collect trip info if necessary
-        if self.is_record:
-            command += ['--tripinfo-output',
-                        self.output_path + ('%s_%s_trip.xml' % (self.name, self.agent))]
-        subprocess.Popen(command)
-        # wait 2s to establish the traci server
-        time.sleep(2)
-        self.sim = traci.connect(port=self.port)
-
-    def _init_sim_config(self):
-        # needs to be overwriteen
-        raise NotImplementedError()
-
-    def _init_sim_traffic(self):
-        return
-
-    def _init_state_space(self):
+    def _init_state_space(self) -> None:
         self._reset_state()
+
         self.n_s_ls = []
         self.n_w_ls = []
         self.n_f_ls = []
+
         for node_name in self.node_names:
             node = self.nodes[node_name]
+
             num_wave = node.num_state
             num_fingerprint = 0
-            for nnode_name in node.neighbor:
-                if self.agent not in ['a2c', 'greedy']:
-                    # all marl agents have neighborhood communication
-                    num_wave += self.nodes[nnode_name].num_state
-                if self.agent == 'ma2c':
-                    # only ma2c uses neighbor's policy
-                    num_fingerprint += self.nodes[nnode_name].num_fingerprint
-            num_wait = 0 if 'wait' not in self.state_names else node.num_state
-            self.n_s_ls.append(num_wave + num_wait + num_fingerprint)
+
+            for neighbor_name in node.neighbor:
+                if neighbor_name not in self.nodes:
+                    raise ValueError(
+                        f"Node {node_name} references unknown neighbor "
+                        f"{neighbor_name}."
+                    )
+
+                if self.agent not in ("a2c", "greedy"):
+                    num_wave += self.nodes[
+                        neighbor_name
+                    ].num_state
+
+                if self.agent == "ma2c":
+                    num_fingerprint += self.nodes[
+                        neighbor_name
+                    ].num_fingerprint
+
+            num_wait = (
+                0
+                if "wait" not in self.state_names
+                else node.num_state
+            )
+
+            self.n_s_ls.append(
+                num_wave + num_wait + num_fingerprint
+            )
             self.n_f_ls.append(num_fingerprint)
             self.n_w_ls.append(num_wait)
-        self.n_s = np.sum(np.array(self.n_s_ls))
 
-    def _measure_reward_step(self):
+        self.n_s = int(np.sum(self.n_s_ls))
+
+    def _get_node_state_num(self, node: Node) -> int:
+        expected_lanes = self.phase_map.get_lane_num(
+            node.phase_id
+        )
+
+        if len(node.lanes_in) != expected_lanes:
+            raise ValueError(
+                f"Node {node.name} has {len(node.lanes_in)} "
+                f"controlled lanes, but its phase configuration "
+                f"expects {expected_lanes}."
+            )
+
+        return len(node.ilds_in)
+
+    def _reset_state(self) -> None:
+        for node_name in self.node_names:
+            node = self.nodes[node_name]
+
+            node.prev_action = 0
+            node.num_fingerprint = max(0, node.n_a - 1)
+            node.num_state = self._get_node_state_num(node)
+
+            node.wave_state = np.zeros(
+                node.num_state,
+                dtype=np.float32,
+            )
+            node.wait_state = np.zeros(
+                node.num_state,
+                dtype=np.float32,
+            )
+            node.fingerprint = np.zeros(
+                node.num_fingerprint,
+                dtype=np.float32,
+            )
+
+    # phase control
+
+    def _get_node_phase(
+        self,
+        action: int,
+        node_name: str,
+        phase_type: str,
+    ) -> str:
+        node = self.nodes[node_name]
+
+        current_phase = self.phase_map.get_phase(
+            node.phase_id,
+            action,
+        )
+
+        if phase_type == "green":
+            return current_phase
+
+        if phase_type != "yellow":
+            raise ValueError(
+                "phase_type must be 'green' or 'yellow'."
+            )
+
+        previous_action = node.prev_action
+        node.prev_action = int(action)
+
+        if previous_action < 0 or action == previous_action:
+            return current_phase
+
+        previous_phase = self.phase_map.get_phase(
+            node.phase_id,
+            previous_action,
+        )
+
+        if len(previous_phase) != len(current_phase):
+            raise ValueError(
+                f"Phase length mismatch at node {node_name}."
+            )
+
+        switch_reds = []
+        switch_greens = []
+
+        for index, (old, new) in enumerate(
+            zip(previous_phase, current_phase)
+        ):
+            if old in ("G", "g") and new == "r":
+                switch_reds.append(index)
+            elif old == "r" and new in ("G", "g"):
+                switch_greens.append(index)
+
+        if not switch_reds:
+            return current_phase
+
+        yellow_phase = list(current_phase)
+
+        for index in switch_reds:
+            yellow_phase[index] = "y"
+
+        for index in switch_greens:
+            yellow_phase[index] = "r"
+
+        return "".join(yellow_phase)
+
+    def _set_phase(
+        self,
+        action: Sequence[int],
+        phase_type: str,
+        phase_duration: int,
+    ) -> None:
+        if self.sim is None:
+            raise RuntimeError("SUMO is not connected.")
+
+        actions = list(action)
+
+        if len(actions) != len(self.node_names):
+            raise ValueError(
+                f"Expected {len(self.node_names)} actions, "
+                f"received {len(actions)}."
+            )
+
+        for node_name, current_action in zip(
+            self.node_names,
+            actions,
+        ):
+            node = self.nodes[node_name]
+
+            phase = self._get_node_phase(
+                int(current_action),
+                node_name,
+                phase_type,
+            )
+
+            self.sim.trafficlight.setRedYellowGreenState(
+                node_name,
+                phase,
+            )
+
+            self.sim.trafficlight.setPhaseDuration(
+                node_name,
+                phase_duration,
+            )
+
+    def _transfer_action(self, action: int) -> list[int]:
+        """Convert a global discrete action into local node actions."""
+
+        action = int(action)
+
+        if not 0 <= action < self.n_a:
+            raise ValueError(
+                f"Global action must be in [0, {self.n_a - 1}]."
+            )
+
+        remaining = action
+        action_list = []
+
+        for phase_count in self.n_a_ls[:-1]:
+            remaining, local_action = divmod(
+                remaining,
+                phase_count,
+            )
+            action_list.append(local_action)
+
+        action_list.append(remaining)
+
+        return action_list
+
+    # 
+    # State measurement
+    # ------------------------------------------------------------------
+
+    def _get_state(self) -> Any:
+        self._measure_state_step()
+
+        state = []
+
+        for node_name in self.node_names:
+            node = self.nodes[node_name]
+
+            if self.agent == "greedy":
+                state.append(node.wave_state)
+
+            elif self.agent == "a2c":
+                if "wait" in self.state_names:
+                    state.append(
+                        np.concatenate(
+                            [
+                                node.wave_state,
+                                node.wait_state,
+                            ]
+                        )
+                    )
+                else:
+                    state.append(node.wave_state)
+
+            else:
+                current_state = [node.wave_state]
+
+                for neighbor_name in node.neighbor:
+                    neighbor_wave = self.nodes[
+                        neighbor_name
+                    ].wave_state
+
+                    if self.agent == "ma2c":
+                        neighbor_wave = (
+                            neighbor_wave * self.coop_gamma
+                        )
+
+                    current_state.append(neighbor_wave)
+
+                if "wait" in self.state_names:
+                    current_state.append(node.wait_state)
+
+                if self.agent == "ma2c":
+                    for neighbor_name in node.neighbor:
+                        current_state.append(
+                            self.nodes[
+                                neighbor_name
+                            ].fingerprint
+                        )
+
+                state.append(
+                    np.concatenate(current_state)
+                )
+
+        if self.agent == "a2c":
+            return (
+                np.concatenate(state)
+                if state
+                else np.array([], dtype=np.float32)
+            )
+
+        return state
+
+    def _measure_state_step(self) -> None:
+        if self.sim is None:
+            raise RuntimeError("SUMO is not connected.")
+
+        for node_name in self.node_names:
+            node = self.nodes[node_name]
+
+            for state_name in self.state_names:
+                current_state = []
+
+                for lane_id in node.ilds_in:
+                    if state_name == "wave":
+                        if self.name == "real_net":
+                            value = (
+                                self.sim.lane
+                                .getLastStepVehicleNumber(lane_id)
+                            )
+                        else:
+                            value = (
+                                self.sim.lanearea
+                                .getLastStepVehicleNumber(lane_id)
+                            )
+
+                    elif state_name == "wait":
+                        value = self._get_lane_max_wait(lane_id)
+
+                    else:
+                        raise ValueError(
+                            f"Unsupported state name: {state_name}"
+                        )
+
+                    current_state.append(value)
+
+                current_state = np.asarray(
+                    current_state,
+                    dtype=np.float32,
+                )
+
+                if self.record_stats:
+                    self.state_stat[state_name].extend(
+                        current_state.tolist()
+                    )
+
+                normalized = self._norm_clip_state(
+                    current_state,
+                    self.norms[state_name],
+                    self.clips[state_name],
+                )
+
+                if state_name == "wave":
+                    node.wave_state = normalized
+                elif state_name == "wait":
+                    node.wait_state = normalized
+
+    def _get_lane_max_wait(self, lane_id: str) -> float:
+        """Return the waiting time of the vehicle furthest along a lane."""
+
+        if self.name == "real_net":
+            vehicle_ids = (
+                self.sim.lane.getLastStepVehicleIDs(lane_id)
+            )
+        else:
+            vehicle_ids = (
+                self.sim.lanearea.getLastStepVehicleIDs(lane_id)
+            )
+
+        max_position = -np.inf
+        max_wait = 0.0
+
+        for vehicle_id in vehicle_ids:
+            position = self.sim.vehicle.getLanePosition(
+                vehicle_id
+            )
+
+            if position > max_position:
+                max_position = position
+                max_wait = self.sim.vehicle.getWaitingTime(
+                    vehicle_id
+                )
+
+        return max_wait
+
+    @staticmethod
+    def _norm_clip_state(
+        x: np.ndarray,
+        norm: float,
+        clip: float = -1,
+    ) -> np.ndarray:
+        if norm == 0:
+            raise ValueError("Normalization factor cannot be zero.")
+
+        normalized = x / norm
+
+        if clip < 0:
+            return normalized
+
+        return np.clip(normalized, 0, clip)
+
+    # ------------------------------------------------------------------
+    # Reward measurement
+    # ------------------------------------------------------------------
+
+    def _measure_reward_step(self) -> np.ndarray:
+        if self.sim is None:
+            raise RuntimeError("SUMO is not connected.")
+
         rewards = []
+
         for node_name in self.node_names:
             queues = []
             waits = []
-            for ild in self.nodes[node_name].ilds_in:
-                if self.obj in ['queue', 'hybrid']:
-                    if self.name == 'real_net':
-                        cur_queue = min(10, self.sim.lane.getLastStepHaltingNumber(ild))
-                    else:
-                        cur_queue = self.sim.lanearea.getLastStepHaltingNumber(ild)
-                    queues.append(cur_queue)
-                if self.obj in ['wait', 'hybrid']:
-                    max_pos = 0
-                    car_wait = 0
-                    if self.name == 'real_net':
-                        cur_cars = self.sim.lane.getLastStepVehicleIDs(ild)
-                    else:
-                        cur_cars = self.sim.lanearea.getLastStepVehicleIDs(ild)
-                    for vid in cur_cars:
-                        car_pos = self.sim.vehicle.getLanePosition(vid)
-                        if car_pos > max_pos:
-                            max_pos = car_pos
-                            car_wait = self.sim.vehicle.getWaitingTime(vid)
-                    waits.append(car_wait)
-                # if self.name == 'real_net':
-                #     lane_name = ild.split(':')[1]
-                # else:
-                #     lane_name = 'e:' + ild.split(':')[1]
-                # queues.append(self.sim.lane.getLastStepHaltingNumber(lane_name))
 
-            queue = np.sum(np.array(queues)) if len(queues) else 0
-            wait = np.sum(np.array(waits)) if len(waits) else 0
-            # if self.obj in ['wait', 'hybrid']:
-            #     wait = np.sum(self.nodes[node_name].waits * (queues > 0))
-            if self.obj == 'queue':
-                reward = - queue
-            elif self.obj == 'wait':
-                reward = - wait
+            for lane_id in self.nodes[node_name].ilds_in:
+                if self.obj in ("queue", "hybrid"):
+                    if self.name == "real_net":
+                        queue = min(
+                            10,
+                            self.sim.lane
+                            .getLastStepHaltingNumber(lane_id),
+                        )
+                    else:
+                        queue = (
+                            self.sim.lanearea
+                            .getLastStepHaltingNumber(lane_id)
+                        )
+
+                    queues.append(queue)
+
+                if self.obj in ("wait", "hybrid"):
+                    waits.append(
+                        self._get_lane_max_wait(lane_id)
+                    )
+
+            total_queue = float(np.sum(queues))
+            total_wait = float(np.sum(waits))
+
+            if self.obj == "queue":
+                reward = -total_queue
+            elif self.obj == "wait":
+                reward = -total_wait
+            elif self.obj == "hybrid":
+                reward = (
+                    -total_queue
+                    - self.coef_wait * total_wait
+                )
             else:
-                reward = - queue - self.coef_wait * wait
+                raise ValueError(
+                    f"Unsupported objective: {self.obj}"
+                )
+
             rewards.append(reward)
-        return np.array(rewards)
 
-    def _measure_state_step(self):
-        for node_name in self.node_names:
-            node = self.nodes[node_name]
-            for state_name in self.state_names:
-                if state_name == 'wave':
-                    cur_state = []
-                    for ild in node.ilds_in:
-                        if self.name == 'real_net':
-                            cur_wave = self.sim.lane.getLastStepVehicleNumber(ild)
-                        else:
-                            cur_wave = self.sim.lanearea.getLastStepVehicleNumber(ild)
-                        cur_state.append(cur_wave)
-                    cur_state = np.array(cur_state)
-                else:
-                    cur_state = []
-                    for ild in node.ilds_in:
-                        max_pos = 0
-                        car_wait = 0
-                        if self.name == 'real_net':
-                            cur_cars = self.sim.lane.getLastStepVehicleIDs(ild)
-                        else:
-                            cur_cars = self.sim.lanearea.getLastStepVehicleIDs(ild)
-                        for vid in cur_cars:
-                            car_pos = self.sim.vehicle.getLanePosition(vid)
-                            if car_pos > max_pos:
-                                max_pos = car_pos
-                                car_wait = self.sim.vehicle.getWaitingTime(vid)
-                        cur_state.append(car_wait)
-                    cur_state = np.array(cur_state)
-                if self.record_stats:
-                    self.state_stat[state_name] += list(cur_state)
-                # normalization
-                norm_cur_state = self._norm_clip_state(cur_state,
-                                                       self.norms[state_name],
-                                                       self.clips[state_name])
-                if state_name == 'wave':
-                    node.wave_state = norm_cur_state
-                else:
-                    node.wait_state = norm_cur_state
+        return np.asarray(rewards, dtype=np.float32)
 
-    def _measure_traffic_step(self):
-        cars = self.sim.vehicle.getIDList()
-        num_tot_car = len(cars)
-        num_in_car = self.sim.simulation.getDepartedNumber()
-        num_out_car = self.sim.simulation.getArrivedNumber()
-        if num_tot_car > 0:
-            avg_waiting_time = np.mean([self.sim.vehicle.getWaitingTime(car) for car in cars])
-            avg_speed = np.mean([self.sim.vehicle.getSpeed(car) for car in cars])
-        else:
-            avg_speed = 0
-            avg_waiting_time = 0
-        # all trip-related measurements are not supported by traci,
-        # need to read from outputfile afterwards
-        queues = []
-        for node_name in self.node_names:
-            for ild in self.nodes[node_name].ilds_in:
-                queues.append(self.sim.lane.getLastStepHaltingNumber(ild))
-        avg_queue = np.mean(np.array(queues))
-        std_queue = np.std(np.array(queues))
-        cur_traffic = {'episode': self.cur_episode,
-                       'time_sec': self.cur_sec,
-                       'number_total_car': num_tot_car,
-                       'number_departed_car': num_in_car,
-                       'number_arrived_car': num_out_car,
-                       'avg_wait_sec': avg_waiting_time,
-                       'avg_speed_mps': avg_speed,
-                       'std_queue': std_queue,
-                       'avg_queue': avg_queue}
-        self.traffic_data.append(cur_traffic)
+    # ------------------------------------------------------------------
+    # Simulation and traffic measurements
+    # ------------------------------------------------------------------
 
-    @staticmethod
-    def _norm_clip_state(x, norm, clip=-1):
-        x = x / norm
-        return x if clip < 0 else np.clip(x, 0, clip)
+    def _simulate(self, num_step: int) -> None:
+        if self.sim is None:
+            raise RuntimeError("SUMO is not connected.")
 
-    def _reset_state(self):
-        for node_name in self.node_names:
-            node = self.nodes[node_name]
-            # prev action for yellow phase before each switch
-            node.prev_action = 0
-            # fingerprint is previous policy[:-1]
-            node.num_fingerprint = node.n_a - 1
-            node.num_state = self._get_node_state_num(node)
-            # node.waves = np.zeros(node.num_state)
-            # node.waits = np.zeros(node.num_state)
-
-    def _set_phase(self, action, phase_type, phase_duration):
-        for node_name, a in zip(self.node_names, list(action)):
-            phase = self._get_node_phase(a, node_name, phase_type)
-            self.sim.trafficlight.setRedYellowGreenState(node_name, phase)
-            self.sim.trafficlight.setPhaseDuration(node_name, phase_duration)
-
-    def _simulate(self, num_step):
-        # reward = np.zeros(len(self.control_node_names))
-        for _ in range(num_step):
+        for _ in range(int(num_step)):
             self.sim.simulationStep()
-            # self._measure_state_step()
-            # reward += self._measure_reward_step()
             self.cur_sec += 1
+
             if self.is_record:
-                # self._debug_traffic_step()
                 self._measure_traffic_step()
-        # return reward
 
-    def _transfer_action(self, action):
-        '''Transfer global action to a list of local actions'''
-        phase_nums = []
-        for node in self.control_node_names:
-            phase_nums.append(self.nodes[node].phase_num)
-        action_ls = []
-        for i in range(len(phase_nums) - 1):
-            action, cur_action = divmod(action, phase_nums[i])
-            action_ls.append(cur_action)
-        action_ls.append(action)
-        return action_ls
+    def _init_sim_traffic(self) -> None:
+        """Optional subclass hook for episode-specific traffic setup."""
+        return
 
-    def _update_waits(self, action):
-        for node_name, a in zip(self.node_names, action):
-            red_lanes = set()
+    def _measure_traffic_step(self) -> None:
+        if self.sim is None:
+            return
+
+        vehicle_ids = self.sim.vehicle.getIDList()
+
+        total_cars = len(vehicle_ids)
+        departed_cars = (
+            self.sim.simulation.getDepartedNumber()
+        )
+        arrived_cars = (
+            self.sim.simulation.getArrivedNumber()
+        )
+
+        if total_cars:
+            waiting_times = [
+                self.sim.vehicle.getWaitingTime(vehicle_id)
+                for vehicle_id in vehicle_ids
+            ]
+            speeds = [
+                self.sim.vehicle.getSpeed(vehicle_id)
+                for vehicle_id in vehicle_ids
+            ]
+
+            avg_waiting_time = float(np.mean(waiting_times))
+            avg_speed = float(np.mean(speeds))
+        else:
+            avg_waiting_time = 0.0
+            avg_speed = 0.0
+
+        queues = []
+
+        for node_name in self.node_names:
+            for lane_id in self.nodes[node_name].ilds_in:
+                queues.append(
+                    self.sim.lane.getLastStepHaltingNumber(
+                        lane_id
+                    )
+                )
+
+        if queues:
+            avg_queue = float(np.mean(queues))
+            std_queue = float(np.std(queues))
+        else:
+            avg_queue = 0.0
+            std_queue = 0.0
+
+        self.traffic_data.append(
+            {
+                "episode": self.cur_episode,
+                "time_sec": self.cur_sec,
+                "number_total_car": total_cars,
+                "number_departed_car": departed_cars,
+                "number_arrived_car": arrived_cars,
+                "avg_wait_sec": avg_waiting_time,
+                "avg_speed_mps": avg_speed,
+                "std_queue": std_queue,
+                "avg_queue": avg_queue,
+            }
+        )
+
+    def _debug_traffic_step(self) -> None:
+        """Record per-node lane-level debugging information."""
+
+        if self.sim is None:
+            return
+
+        for node_name in self.node_names:
             node = self.nodes[node_name]
-            for i in self.phase_map.get_red_lanes(node.phase_id, a):
-                red_lanes.add(node.lanes_in[i])
-            for i in range(len(node.waits)):
-                lane = node.ilds_in[i]
-                if lane in red_lanes:
-                    node.waits[i] += self.control_interval_sec
-                else:
-                    node.waits[i] = 0
 
-    def collect_tripinfo(self):
-        # read trip xml, has to be called externally to get complete file
-        trip_file = self.output_path + ('%s_%s_trip.xml' % (self.name, self.agent))
-        tree = ET.ElementTree(file=trip_file)
-        for child in tree.getroot():
-            cur_trip = child.attrib
-            cur_dict = {}
-            cur_dict['episode'] = self.cur_episode
-            cur_dict['id'] = cur_trip['id']
-            cur_dict['depart_sec'] = cur_trip['depart']
-            cur_dict['arrival_sec'] = cur_trip['arrival']
-            cur_dict['duration_sec'] = cur_trip['duration']
-            cur_dict['wait_step'] = cur_trip['waitingCount']
-            cur_dict['wait_sec'] = cur_trip['waitingTime']
-            self.trip_data.append(cur_dict)
-        # delete the current xml
-        cmd = 'rm ' + trip_file
-        subprocess.check_call(cmd, shell=True)
+            phase = (
+                self.sim.trafficlight
+                .getRedYellowGreenState(node_name)
+            )
 
-    def init_data(self, is_record, record_stats, output_path):
-        self.is_record = is_record
-        self.record_stats = record_stats
-        self.output_path = output_path
+            traffic_record = {
+                "episode": self.cur_episode,
+                "time_sec": self.cur_sec,
+                "node": node_name,
+                "action": node.prev_action,
+                "phase": phase,
+            }
+
+            for index, lane_id in enumerate(node.ilds_in):
+                prefix = f"lane{index}_"
+
+                traffic_record[prefix + "queue"] = (
+                    self.sim.lane.getLastStepHaltingNumber(
+                        lane_id
+                    )
+                )
+
+                traffic_record[prefix + "flow"] = (
+                    self.sim.lane.getLastStepVehicleNumber(
+                        lane_id
+                    )
+                )
+
+            self.traffic_data.append(traffic_record)
+
+    # ------------------------------------------------------------------
+    # Fingerprints and policies
+    # ------------------------------------------------------------------
+
+    def _init_policy(self) -> list[np.ndarray]:
+        policy = []
+
+        for node_name in self.node_names:
+            phase_count = self.nodes[node_name].n_a
+            probability = 1.0 / phase_count
+
+            policy.append(
+                np.full(
+                    phase_count,
+                    probability,
+                    dtype=np.float32,
+                )
+            )
+
+        return policy
+
+    def update_fingerprint(
+        self,
+        policy: Sequence[Sequence[float]],
+    ) -> None:
+        if len(policy) != len(self.node_names):
+            raise ValueError(
+                "Policy count does not match the number of nodes."
+            )
+
+        for node_name, node_policy in zip(
+            self.node_names,
+            policy,
+        ):
+            self.nodes[node_name].fingerprint = np.asarray(
+                node_policy,
+                dtype=np.float32,
+            )[:-1]
+
+    # ------------------------------------------------------------------
+    # Episode management
+    # ------------------------------------------------------------------
+
+    def reset(
+        self,
+        gui: bool = False,
+        test_ind: int = 0,
+    ) -> Any:
+        """Start a new simulation episode and return its initial state."""
+
+        if self.train_mode:
+            seed = self.seed
+        else:
+            if not self.test_seeds:
+                raise ValueError(
+                    "No test seeds are configured."
+                )
+
+            if not 0 <= test_ind < len(self.test_seeds):
+                raise IndexError(
+                    f"test_ind must be between 0 and "
+                    f"{len(self.test_seeds) - 1}."
+                )
+
+            seed = self.test_seeds[test_ind]
+
+        self._init_sim(seed, gui=gui)
+
+        self.cur_sec = 0
+        self.cur_episode += 1
+
+        try:
+            self._reset_state()
+
+            if self.agent == "ma2c":
+                self.update_fingerprint(
+                    self._init_policy()
+                )
+
+            self._init_sim_traffic()
+
+            if self.train_mode:
+                self.seed += 1
+
+            return self._get_state()
+
+        except Exception:
+            self.terminate()
+            raise
+
+    def step(
+        self,
+        action: Sequence[int] | int,
+    ) -> tuple[Any, Any, bool, float]:
+        """Advance the simulation by one control interval."""
+
+        if self.sim is None:
+            raise RuntimeError(
+                "SUMO is not running. Call reset() first."
+            )
+
+        if self.agent == "a2c":
+            action = self._transfer_action(int(action))
+        else:
+            action = list(action)
+
+        if len(action) != len(self.node_names):
+            raise ValueError(
+                f"Expected {len(self.node_names)} local actions, "
+                f"received {len(action)}."
+            )
+
+        for node_name, current_action in zip(
+            self.node_names,
+            action,
+        ):
+            phase_count = self.nodes[node_name].n_a
+
+            if not 0 <= int(current_action) < phase_count:
+                raise ValueError(
+                    f"Invalid action {current_action} for "
+                    f"node {node_name}; expected 0 to "
+                    f"{phase_count - 1}."
+                )
+
+        self._set_phase(
+            action,
+            "yellow",
+            self.yellow_interval_sec,
+        )
+
+        self._simulate(self.yellow_interval_sec)
+
+        remaining_interval = (
+            self.control_interval_sec
+            - self.yellow_interval_sec
+        )
+
+        self._set_phase(
+            action,
+            "green",
+            remaining_interval,
+        )
+
+        self._simulate(remaining_interval)
+
+        state = self._get_state()
+        local_reward = self._measure_reward_step()
+
+        done = (
+            self.cur_sec >= self.episode_length_sec
+        )
+
+        global_reward = float(np.sum(local_reward))
+
+        if self.is_record:
+            action_string = ",".join(
+                str(int(value))
+                for value in action
+            )
+
+            self.control_data.append(
+                {
+                    "episode": self.cur_episode,
+                    "time_sec": self.cur_sec,
+                    "step": (
+                        self.cur_sec
+                        / self.control_interval_sec
+                    ),
+                    "action": action_string,
+                    "reward": global_reward,
+                }
+            )
+
+        # return  rewards during evaluation.
+        if not self.train_mode:
+            return (
+                state,
+                local_reward,
+                done,
+                global_reward,
+            )
+
+        if self.agent in ("a2c", "greedy"):
+            reward = global_reward
+
+        elif self.agent != "ma2c":
+            # Shared global reward for independent RL agents.
+            reward = np.full(
+                len(local_reward),
+                global_reward,
+                dtype=np.float32,
+            )
+
+            if self.name == "real_net":
+                reward /= (
+                    len(self.node_names)
+                    * REALNET_REWARD_NORM
+                )
+
+        else:
+            # reward for MA2C.
+            reward_list = []
+
+            for node_name, current_reward in zip(
+                self.node_names,
+                local_reward,
+            ):
+                combined_reward = float(current_reward)
+
+                for neighbor_name in self.nodes[
+                    node_name
+                ].neighbor:
+                    neighbor_reward = local_reward[
+                        self.node_names.index(neighbor_name)
+                    ]
+
+                    combined_reward += (
+                        self.coop_gamma
+                        * neighbor_reward
+                    )
+
+                if self.name == "real_net":
+                    node_count = (
+                        1
+                        + len(
+                            self.nodes[node_name].neighbor
+                        )
+                    )
+
+                    combined_reward /= (
+                        node_count * REALNET_REWARD_NORM
+                    )
+
+                reward_list.append(combined_reward)
+
+            reward = np.asarray(
+                reward_list,
+                dtype=np.float32,
+            )
+
+        return state, reward, done, global_reward
+
+    # ------------------------------------------------------------------
+    # Data and statistics
+
+
+    def init_data(
+        self,
+        is_record: bool,
+        record_stats: bool,
+        output_path: str | Path,
+    ) -> None:
+        self.is_record = bool(is_record)
+        self.record_stats = bool(record_stats)
+
+        self.output_path = str(
+            Path(output_path)
+        )
+
+        Path(self.output_path).mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
         if self.is_record:
             self.traffic_data = []
             self.control_data = []
             self.trip_data = []
+
         if self.record_stats:
-            self.state_stat = {}
-            for state_name in self.state_names:
-                self.state_stat[state_name] = []
+            self.state_stat = {
+                state_name: []
+                for state_name in self.state_names
+            }
 
-    def init_test_seeds(self, test_seeds):
-        self.test_num = len(test_seeds)
-        self.test_seeds = test_seeds
+    def init_test_seeds(
+        self,
+        test_seeds: Sequence[int],
+    ) -> None:
+        self.test_seeds = list(test_seeds)
+        self.test_num = len(self.test_seeds)
 
-    def output_data(self):
+    def collect_tripinfo(self) -> None:
+        """Read SUMO tripinfo XML into self.trip_data."""
+
         if not self.is_record:
-            logging.error('Env: no record to output!')
-        control_data = pd.DataFrame(self.control_data)
-        control_data.to_csv(self.output_path + ('%s_%s_control.csv' % (self.name, self.agent)))
-        traffic_data = pd.DataFrame(self.traffic_data)
-        traffic_data.to_csv(self.output_path + ('%s_%s_traffic.csv' % (self.name, self.agent)))
-        trip_data = pd.DataFrame(self.trip_data)
-        trip_data.to_csv(self.output_path + ('%s_%s_trip.csv' % (self.name, self.agent)))
+            logging.warning(
+                "Trip information is unavailable because recording "
+                "is disabled."
+            )
+            return
 
-    def reset(self, gui=False, test_ind=0):
-        # have to terminate previous sim before calling reset
-        self._reset_state()
-        if self.train_mode:
-            seed = self.seed
-        else:
-            seed = self.test_seeds[test_ind]
-        # self._init_sim(gui=True)
-        self._init_sim(seed, gui=gui)
-        self.cur_sec = 0
-        self.cur_episode += 1
-        # initialize fingerprint
-        if self.agent == 'ma2c':
-            self.update_fingerprint(self._init_policy())
-        self._init_sim_traffic()
-        # next environment random condition should be different
-        self.seed += 1
-        return self._get_state()
+        trip_file = (
+            Path(self.output_path)
+            / f"{self.name}_{self.agent}_trip.xml"
+        )
 
-    def terminate(self):
-        self.sim.close()
+        if not trip_file.exists():
+            logging.warning(
+                "Tripinfo file does not exist: %s",
+                trip_file,
+            )
+            return
 
-    def step(self, action):
-        if self.agent == 'a2c':
-            action = self._transfer_action(action)
-        # self._update_waits(action)
-        self._set_phase(action, 'yellow', self.yellow_interval_sec)
-        self._simulate(self.yellow_interval_sec)
-        rest_interval_sec = self.control_interval_sec - self.yellow_interval_sec
-        self._set_phase(action, 'green', rest_interval_sec)
-        self._simulate(rest_interval_sec)
-        state = self._get_state()
-        reward = self._measure_reward_step()
-        done = False
-        if self.cur_sec >= self.episode_length_sec:
-            done = True
-        global_reward = np.sum(reward) # for fair comparison
-        if self.is_record:
-            action_r = ','.join(['%d' % a for a in action])
-            cur_control = {'episode': self.cur_episode,
-                           'time_sec': self.cur_sec,
-                           'step': self.cur_sec / self.control_interval_sec,
-                           'action': action_r,
-                           'reward': global_reward}
-            self.control_data.append(cur_control)
+        tree = ET.parse(trip_file)
 
-        # use local rewards in test
-        if not self.train_mode:
-            return state, reward, done, global_reward
-        if self.agent in ['a2c', 'greedy']:
-            reward = global_reward
-        elif self.agent != 'ma2c':
-            # global reward is shared in independent rl
-            new_reward = [global_reward] * len(reward)
-            reward = np.array(new_reward)
-            if self.name == 'real_net':
-                # reward normalization in env for realnet
-                reward = reward / (len(self.node_names) * REALNET_REWARD_NORM)
-        else:
-            # discounted global reward for ma2c
-            new_reward = []
-            for node_name, r in zip(self.node_names, reward):
-                cur_reward = r
-                for nnode_name in self.nodes[node_name].neighbor:
-                    i = self.node_names.index(nnode_name)
-                    cur_reward += self.coop_gamma * reward[i]
-                # for i, nnode in enumerate(self.node_names):
-                #     if nnode == node:
-                #         continue
-                #     if nnode in self.nodes[node].neighbor:
-                #         cur_reward += self.coop_gamma * reward[i]
-                #     elif self.name == 'small_grid':
-                #         # in small grid, agent is at most 2 steps away
-                #         cur_reward += (self.coop_gamma ** 2) * reward[i]
-                #     else:
-                #         # in large grid, a distance map is used
-                #         if nnode in self.distance_map[node]:
-                #             distance = self.distance_map[node][nnode]
-                #             cur_reward += (self.coop_gamma ** distance) * reward[i]
-                #         else:
-                #             cur_reward += (self.coop_gamma ** self.max_distance) * reward[i]
-                if self.name != 'real_net':
-                    new_reward.append(cur_reward)
-                else:
-                    n_node = 1 + len(self.nodes[node_name].neighbor)
-                    new_reward.append(cur_reward / (n_node * REALNET_REWARD_NORM))
-            reward = np.array(new_reward)
-        return state, reward, done, global_reward
+        for trip in tree.getroot():
+            attributes = trip.attrib
 
-    def update_fingerprint(self, policy):
-        for node_name, pi in zip(self.node_names, policy):
-            self.nodes[node_name].fingerprint = np.array(pi)[:-1]
+            self.trip_data.append(
+                {
+                    "episode": self.cur_episode,
+                    "id": attributes.get("id"),
+                    "depart_sec": attributes.get("depart"),
+                    "arrival_sec": attributes.get("arrival"),
+                    "duration_sec": attributes.get("duration"),
+                    "wait_step": attributes.get("waitingCount"),
+                    "wait_sec": attributes.get("waitingTime"),
+                }
+            )
+
+        trip_file.unlink(missing_ok=True)
+
+    def output_data(self) -> None:
+        """Save recorded control, traffic, and trip data as CSV files."""
+
+        if not self.is_record:
+            logging.warning(
+                "No recording data available to output."
+            )
+            return
+
+        output_dir = Path(self.output_path)
+        output_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        data_frames = {
+            "control": pd.DataFrame(self.control_data),
+            "traffic": pd.DataFrame(self.traffic_data),
+            "trip": pd.DataFrame(self.trip_data),
+        }
+
+        for data_name, data_frame in data_frames.items():
+            output_file = (
+                output_dir
+                / f"{self.name}_{self.agent}_{data_name}.csv"
+            )
+
+            data_frame.to_csv(
+                output_file,
+                index=False,
+            )
+
+            logging.info(
+                "Saved %s data to %s",
+                data_name,
+                output_file,
+            )
